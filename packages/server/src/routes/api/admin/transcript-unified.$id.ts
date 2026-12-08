@@ -3,9 +3,10 @@ import { createFileRoute } from "@tanstack/react-router";
 import { env } from "@/lib/env";
 import { eq } from "drizzle-orm";
 import * as queries from "../../../db/queries";
-import { transcripts } from "../../../db/schema";
+import { repos, transcripts } from "../../../db/schema";
 import { createAuth } from "../../../lib/auth";
 import { logger } from "../../../lib/logger";
+import { readTranscriptStorage } from "../../../lib/transcript-storage";
 
 async function requireAdmin(request: Request): Promise<string | Response> {
   const auth = createAuth();
@@ -46,17 +47,23 @@ export const Route = createFileRoute("/api/admin/transcript-unified/$id" as any)
 
         const db = createDrizzle(env.DB);
 
-        // Get transcript from database to find R2 path
-        const transcript = await db.query.transcripts.findFirst({
-          where: eq(transcripts.id, id),
-          with: {
-            repo: {
-              columns: { repo: true },
-            },
-          },
-        });
+        const loadTranscript = async () => {
+          const [transcript] = await db
+            .select({
+              repoName: repos.repo,
+              storageKey: transcripts.storageKey,
+              transcriptId: transcripts.transcriptId,
+              userId: transcripts.userId,
+            })
+            .from(transcripts)
+            .leftJoin(repos, eq(transcripts.repoId, repos.id))
+            .where(eq(transcripts.id, id))
+            .limit(1);
+          return transcript;
+        };
+        const initialTranscript = await loadTranscript();
 
-        if (!transcript) {
+        if (!initialTranscript) {
           logger.warn("Admin transcript download: not found", { id });
           return new Response(JSON.stringify({ error: "Transcript not found" }), {
             status: 404,
@@ -64,13 +71,11 @@ export const Route = createFileRoute("/api/admin/transcript-unified/$id" as any)
           });
         }
 
-        // Construct R2 key based on whether it's a repo or private transcript
-        const repoName = transcript.repo?.repo;
-        const r2Key = repoName
-          ? `${repoName}/${transcript.transcriptId}.json`
-          : `private/${transcript.userId}/${transcript.transcriptId}.json`;
-
-        const r2Object = await env.BUCKET.get(r2Key);
+        const {
+          object: r2Object,
+          storageKey: r2Key,
+          transcript,
+        } = await readTranscriptStorage(initialTranscript, loadTranscript);
         if (!r2Object) {
           logger.error("Admin transcript download: R2 object not found", { id, r2Key });
           return new Response(JSON.stringify({ error: "Transcript content not found in storage" }), {

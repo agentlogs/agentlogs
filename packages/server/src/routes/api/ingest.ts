@@ -2,6 +2,7 @@ import { createDrizzle, type DrizzleDB } from "@/db";
 import { createFileRoute } from "@tanstack/react-router";
 import { json } from "@tanstack/react-start";
 import type { TranscriptSource } from "@agentlogs/shared";
+import { getRasterImageMediaType } from "@agentlogs/shared/image-media-types";
 import { unifiedTranscriptSchema } from "@agentlogs/shared/schemas";
 import { env } from "@/lib/env";
 import { and, eq } from "drizzle-orm";
@@ -12,6 +13,7 @@ import { getAuthErrorResponse, requireActiveUserFromSession } from "../../lib/ac
 import { generateSummary } from "../../lib/ai/summarizer";
 import { checkRepoIsPublic } from "../../lib/github";
 import { logger } from "../../lib/logger";
+import { createTranscriptStorageKey, getLegacyTranscriptStorageKey } from "../../lib/storage-key";
 
 export const Route = createFileRoute("/api/ingest")({
   server: {
@@ -86,16 +88,30 @@ export const Route = createFileRoute("/api/ingest")({
         }
 
         // Validate unified transcript with Zod schema
-        const unifiedTranscript = unifiedTranscriptSchema.parse(parsedTranscript);
+        const transcriptResult = unifiedTranscriptSchema.safeParse(parsedTranscript);
+        if (!transcriptResult.success) {
+          logger.warn("Ingest validation failed: invalid unified transcript", { userId });
+          return json({ error: "Invalid unified transcript" }, { status: 400 });
+        }
+        const unifiedTranscript = transcriptResult.data;
 
         // Extract fields from unifiedTranscript
         const transcriptId = unifiedTranscript.id;
         const repoId = unifiedTranscript.git?.repo ?? null;
+        if (!getLegacyTranscriptStorageKey(repoId, userId, transcriptId)) {
+          logger.warn("Ingest validation failed: invalid transcript storage key", { userId });
+          return json({ error: "Invalid transcript ID or repository" }, { status: 400 });
+        }
         const source: TranscriptSource =
           unifiedTranscript.source === "codex" || unifiedTranscript.source === "claude-code"
             ? unifiedTranscript.source
             : "claude-code";
         const cwd = unifiedTranscript.cwd ?? "";
+        const ownerAndTranscript = and(eq(transcripts.transcriptId, transcriptId), eq(transcripts.userId, userId));
+        const existingTranscript = await db.query.transcripts.findFirst({
+          where: ownerAndTranscript,
+          columns: { id: true, sha256: true, storageKey: true, summary: true },
+        });
 
         // Validate client-provided ID if present
         if (providedId) {
@@ -124,31 +140,22 @@ export const Route = createFileRoute("/api/ingest")({
               return json({ error: "Bad Request: ID does not match transcriptId" }, { status: 400 });
             }
             // Ownership and transcriptId verified - will proceed with upsert
-          } else {
-            // No record with this ID - check if transcriptId already exists for this user
-            const existingByTranscriptId = await db.query.transcripts.findFirst({
-              where: and(eq(transcripts.transcriptId, transcriptId), eq(transcripts.userId, userId)),
-              columns: { id: true },
+          } else if (existingTranscript) {
+            // Client lost local DB - return existing ID for caching
+            logger.info("Ingest: returning existing ID (client lost local DB)", {
+              userId,
+              transcriptId,
+              existingId: existingTranscript.id,
+              providedId,
             });
-
-            if (existingByTranscriptId) {
-              // Client lost local DB - return existing ID for caching
-              logger.info("Ingest: returning existing ID (client lost local DB)", {
-                userId,
-                transcriptId,
-                existingId: existingByTranscriptId.id,
-                providedId,
-              });
-              return json({
-                success: true,
-                id: existingByTranscriptId.id,
-                transcriptId,
-                eventsReceived: 0,
-                sha256,
-                status: "exists",
-              });
-            }
-            // New transcript - will create with client-provided ID
+            return json({
+              success: true,
+              id: existingTranscript.id,
+              transcriptId,
+              eventsReceived: 0,
+              sha256,
+              status: "exists",
+            });
           }
         }
 
@@ -173,29 +180,8 @@ export const Route = createFileRoute("/api/ingest")({
           messageCount: unifiedTranscript.messageCount,
         });
 
-        // Check if transcript already exists with same sha256
-        const existingTranscript = repoId
-          ? await db.query.repos.findFirst({
-              where: eq(repos.repo, repoId),
-              with: {
-                transcripts: {
-                  where: and(eq(transcripts.transcriptId, transcriptId), eq(transcripts.userId, userId)),
-                },
-              },
-            })
-          : await (async () => {
-              // For private transcripts (no repo), check by transcriptId and userId only
-              const existingPrivateTranscript = await db.query.transcripts.findFirst({
-                where: and(eq(transcripts.transcriptId, transcriptId), eq(transcripts.userId, userId)),
-              });
-              if (existingPrivateTranscript) {
-                return { transcripts: [existingPrivateTranscript] };
-              }
-              return undefined;
-            })();
-
-        // If transcript exists and SHA-256 matches, return OK
-        if (existingTranscript?.transcripts?.[0] && existingTranscript.transcripts[0].sha256 === sha256) {
+        // Even an unchanged legacy upload gets its own storage object.
+        if (existingTranscript?.storageKey && existingTranscript.sha256 === sha256) {
           logger.info("Ingest skipped: transcript exists with same sha256", {
             userId,
             repoId,
@@ -206,7 +192,7 @@ export const Route = createFileRoute("/api/ingest")({
           });
           return json({
             success: true,
-            id: existingTranscript.transcripts[0].id,
+            id: existingTranscript.id,
             transcriptId,
             eventsReceived: eventCount,
             sha256,
@@ -247,7 +233,7 @@ export const Route = createFileRoute("/api/ingest")({
         // Compute metadata from unified transcript
         // Use cwd from form data (already formatted by CLI) not from re-converted transcript
         // because backend might be in different environment (e.g., Cloudflare Workers)
-        const existingSummary = existingTranscript?.transcripts?.[0]?.summary ?? null;
+        const existingSummary = existingTranscript?.summary ?? null;
 
         // Process blobs (validate SHA256 before any uploads)
         const blobEntries = [...formData.entries()]
@@ -277,7 +263,7 @@ export const Route = createFileRoute("/api/ingest")({
           validatedBlobs.push({
             sha256: actualSha256,
             data: blobData,
-            mediaType: blob.type || "application/octet-stream",
+            mediaType: getRasterImageMediaType(blob.type) ?? "application/octet-stream",
             size: blob.size,
           });
         }
@@ -307,8 +293,6 @@ export const Route = createFileRoute("/api/ingest")({
 
         // All validations passed - now start uploads to R2
         const r2Bucket = env.BUCKET;
-        // For private transcripts (no repo), use "private/<userId>" as prefix
-        const r2KeyPrefix = repoId ? `${repoId}/${transcriptId}` : `private/${userId}/${transcriptId}`;
 
         // Start summary generation in parallel (if needed)
         const clientSummary = unifiedTranscript.summary ?? null;
@@ -328,18 +312,6 @@ export const Route = createFileRoute("/api/ingest")({
               })
           : Promise.resolve(existingSummary ?? clientSummary);
 
-        // Upload unified transcript to R2
-        const unifiedJson = JSON.stringify(unifiedTranscript);
-        const r2UploadsPromise = (async () => {
-          await r2Bucket.put(`${r2KeyPrefix}.json`, unifiedJson, {
-            httpMetadata: { contentType: "application/json" },
-          });
-          logger.debug("Uploaded unified transcript to R2", {
-            key: r2KeyPrefix,
-            unifiedSize: unifiedJson.length,
-          });
-        })();
-
         // Upload validated blobs to R2 in parallel
         const blobUploadsPromise =
           validatedBlobs.length > 0
@@ -355,8 +327,7 @@ export const Route = createFileRoute("/api/ingest")({
               )
             : Promise.resolve();
 
-        // Wait for summary and R2 uploads to complete
-        const [summary] = await Promise.all([summaryPromise, r2UploadsPromise, blobUploadsPromise]);
+        const [summary] = await Promise.all([summaryPromise, blobUploadsPromise]);
 
         // Determine visibility: client override takes precedence, otherwise use default logic
         // Skip expensive default logic if client provided visibility
@@ -400,62 +371,85 @@ export const Route = createFileRoute("/api/ingest")({
           createdAt: unifiedTranscript.timestamp,
         };
 
-        // Insert transcript with summary and visibility included
-        // Use client-provided ID if available, otherwise let the database generate one
-        const insertedTranscript = await db
-          .insert(transcripts)
-          .values({
-            ...(providedId ? { id: providedId } : {}),
-            repoId: repoDbId,
-            userId,
-            sha256,
-            transcriptId,
-            source: unifiedTranscript.source,
-            visibility: finalVisibility.visibility,
-            sharedWithTeamId: finalVisibility.sharedWithTeamId,
-            ...metadata,
-          })
-          .onConflictDoUpdate({
-            target: [transcripts.userId, transcripts.transcriptId],
-            set: {
-              sha256,
-              repoId: repoDbId,
-              // Note: visibility is only set on creation, not on update
-              // User can change it manually in the UI
-              ...metadata,
+        const storageKey = await createTranscriptStorageKey(userId, transcriptId);
+        let saved: { id: string; previousStorageKey: string | null; status: "updated" | "created" };
+        try {
+          await r2Bucket.put(storageKey, JSON.stringify(unifiedTranscript), {
+            httpMetadata: { contentType: "application/json" },
+          });
+
+          // Read the displaced pointer in the same transaction that publishes the new one.
+          saved = db.transaction(
+            (tx) => {
+              const previous = tx
+                .select({ storageKey: transcripts.storageKey })
+                .from(transcripts)
+                .where(ownerAndTranscript)
+                .get();
+              const { id } = tx
+                .insert(transcripts)
+                .values({
+                  ...(providedId ? { id: providedId } : {}),
+                  repoId: repoDbId,
+                  userId,
+                  sha256,
+                  storageKey,
+                  transcriptId,
+                  source: unifiedTranscript.source,
+                  visibility: finalVisibility.visibility,
+                  sharedWithTeamId: finalVisibility.sharedWithTeamId,
+                  ...metadata,
+                })
+                .onConflictDoUpdate({
+                  target: [transcripts.userId, transcripts.transcriptId],
+                  // Visibility is set on creation. Owners can change it in the UI.
+                  set: { sha256, storageKey, repoId: repoDbId, ...metadata },
+                })
+                .returning({ id: transcripts.id })
+                .get();
+
+              for (const { sha256: blobSha256, mediaType, size } of validatedBlobs) {
+                tx.insert(blobs).values({ sha256: blobSha256, mediaType, size }).onConflictDoNothing().run();
+                tx.insert(transcriptBlobs).values({ transcriptId: id, sha256: blobSha256 }).onConflictDoNothing().run();
+              }
+
+              return {
+                id,
+                previousStorageKey: previous?.storageKey ?? null,
+                status: previous ? "updated" : "created",
+              };
             },
-          })
-          .returning({ id: transcripts.id });
-
-        const transcriptDbId = insertedTranscript[0].id;
-
-        // Link blobs to transcript (after transcript insert)
-        if (validatedBlobs.length > 0) {
-          for (const { sha256: blobSha256, mediaType, size } of validatedBlobs) {
-            await db.insert(blobs).values({ sha256: blobSha256, mediaType, size }).onConflictDoNothing();
-            await db
-              .insert(transcriptBlobs)
-              .values({ transcriptId: transcriptDbId, sha256: blobSha256 })
-              .onConflictDoNothing();
-          }
-          logger.info("Linked blobs to transcript", { transcriptId, blobCount: validatedBlobs.length });
+            { behavior: "immediate" },
+          );
+        } catch (error) {
+          await removeUnusedTranscriptObject(storageKey);
+          throw error;
         }
 
-        // Track successful ingestion
-        const status = existingTranscript ? "updated" : "created";
+        if (saved.previousStorageKey) {
+          await removeUnusedTranscriptObject(saved.previousStorageKey);
+        }
 
         return json({
           success: true,
-          id: transcriptDbId,
+          id: saved.id,
           transcriptId,
           eventsReceived: eventCount,
           sha256,
-          status,
+          status: saved.status,
         });
       },
     },
   },
 });
+
+async function removeUnusedTranscriptObject(storageKey: string): Promise<void> {
+  try {
+    await env.BUCKET.delete(storageKey);
+  } catch (error) {
+    logger.warn("Could not remove unused transcript object", { storageKey, error });
+  }
+}
 
 function deriveRepoName(repoId: string): string {
   try {

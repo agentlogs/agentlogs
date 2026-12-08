@@ -1,5 +1,7 @@
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { lstat, mkdir, open, realpath, rm } from "node:fs/promises";
 import path from "node:path";
+import { isStoragePathSegment } from "./storage-key";
 
 interface BucketGetResult {
   body: ReadableStream<Uint8Array>;
@@ -39,25 +41,84 @@ async function normalizeValue(value: BucketValue): Promise<Uint8Array> {
   return value;
 }
 
-class LocalBucket {
+async function statIfPresent(filePath: string) {
+  try {
+    return await lstat(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+export class LocalBucket {
   constructor(private readonly rootDir: string) {}
 
-  private resolvePath(key: string): string {
-    return path.join(this.rootDir, key);
+  private async resolvePath(
+    key: string,
+    createDirectories = false,
+  ): Promise<{ filePath: string; info: Stats | null } | null> {
+    const segments = key.split("/");
+    if (!segments.every(isStoragePathSegment)) throw new Error("Invalid storage key");
+
+    if (createDirectories) await mkdir(this.rootDir, { recursive: true });
+    let parent: string;
+    try {
+      parent = await realpath(this.rootDir);
+    } catch (error) {
+      if (!createDirectories && (error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+
+    // The configured root is trusted. Keys may only descend through real directories inside it.
+    for (const segment of segments.slice(0, -1)) {
+      parent = path.join(parent, segment);
+      let info = await statIfPresent(parent);
+      if (!info && createDirectories) {
+        try {
+          await mkdir(parent);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+        info = await lstat(parent);
+      }
+      if (!info) return null;
+      if (!info.isDirectory()) throw new Error("Invalid storage directory");
+    }
+
+    const filePath = path.join(parent, segments[segments.length - 1]);
+    const info = await statIfPresent(filePath);
+    if (info && !info.isFile()) throw new Error("Invalid storage file");
+    return { filePath, info };
   }
 
   async put(key: string, value: BucketValue, _options?: unknown): Promise<void> {
-    const filePath = this.resolvePath(key);
-    await mkdir(path.dirname(filePath), { recursive: true });
     const bytes = await normalizeValue(value);
-    await writeFile(filePath, bytes);
+    const object = await this.resolvePath(key, true);
+    if (!object) throw new Error("Storage directory not found");
+
+    const file = await open(
+      object.filePath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
+    );
+    try {
+      await file.writeFile(bytes);
+    } finally {
+      await file.close();
+    }
   }
 
   async get(key: string): Promise<BucketGetResult | null> {
-    const filePath = this.resolvePath(key);
-
     try {
-      const bytes = await readFile(filePath);
+      const object = await this.resolvePath(key);
+      if (!object?.info) return null;
+
+      const file = await open(object.filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      let bytes: Buffer;
+      try {
+        bytes = await file.readFile();
+      } finally {
+        await file.close();
+      }
       const uint8 = new Uint8Array(bytes);
       return {
         body: toReadableStream(uint8),
@@ -71,19 +132,17 @@ class LocalBucket {
   }
 
   async head(key: string): Promise<BucketHeadResult | null> {
-    const filePath = this.resolvePath(key);
-
     try {
-      const fileStat = await stat(filePath);
-      return { size: fileStat.size };
+      const object = await this.resolvePath(key);
+      return object?.info ? { size: object.info.size } : null;
     } catch {
       return null;
     }
   }
 
   async delete(key: string): Promise<void> {
-    const filePath = this.resolvePath(key);
-    await rm(filePath, { force: true });
+    const object = await this.resolvePath(key);
+    if (object?.info) await rm(object.filePath, { force: true });
   }
 }
 

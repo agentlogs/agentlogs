@@ -1,5 +1,10 @@
 import type { UnifiedTranscriptMessage } from "@agentlogs/shared/claudecode";
 
+export function getBlobUrl(sha256: string): string {
+  // Bypass immutable responses cached before blob serving was hardened.
+  return `/api/blobs/${encodeURIComponent(sha256)}?v=2`;
+}
+
 /**
  * Type guard to safely check if value is a plain object
  */

@@ -144,6 +144,7 @@ export const transcripts = sqliteTable(
 
     sha256: text("sha256").notNull(),
     transcriptId: text("transcript_id").notNull(),
+    storageKey: text("storage_key"),
     source: text("source").notNull(),
     createdAt: integer("created_at", { mode: "timestamp" })
       .notNull()
@@ -178,9 +179,10 @@ export const transcripts = sqliteTable(
       .notNull(),
   },
   (table) => ({
-    // Note: SQLite unique index on (repoId, transcriptId) where repoId can be null
-    // Multiple rows with (null, transcriptId) are allowed, so we need separate constraint
-    repoTranscriptIdx: uniqueIndex("idx_repo_transcript").on(table.repoId, table.transcriptId),
+    // Legacy storage shares the repository key until each transcript is re-uploaded.
+    legacyRepoTranscriptIdx: uniqueIndex("idx_repo_transcript")
+      .on(table.repoId, table.transcriptId)
+      .where(sql`${table.storageKey} IS NULL`),
     userTranscriptIdx: uniqueIndex("idx_user_transcript").on(table.userId, table.transcriptId),
     repoIdx: index("idx_repo_id").on(table.repoId),
     userIdx: index("idx_user_id").on(table.userId),

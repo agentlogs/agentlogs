@@ -1,4 +1,5 @@
 import { createDrizzle } from "@/db";
+import { getRasterImageMediaType } from "@agentlogs/shared/image-media-types";
 import { createFileRoute } from "@tanstack/react-router";
 import { env } from "@/lib/env";
 import { eq } from "drizzle-orm";
@@ -50,6 +51,22 @@ async function checkBlobAccess(request: Request, sha256: string): Promise<BlobAc
   return { authorized: true, mediaType: blobRecord[0].mediaType };
 }
 
+function blobResponseHeaders(sha256: string, size: number, storedMediaType: string): Headers {
+  const mediaType = getRasterImageMediaType(storedMediaType);
+  const headers = new Headers({
+    "Content-Type": mediaType ?? "application/octet-stream",
+    "Content-Length": String(size),
+    "Content-Security-Policy": "sandbox",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": mediaType ? "private, max-age=31536000, immutable" : "private, no-store",
+    ETag: sha256,
+  });
+  if (!mediaType) {
+    headers.set("Content-Disposition", "attachment");
+  }
+  return headers;
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const Route = createFileRoute("/api/blobs/$sha256" as any)({
   server: {
@@ -69,11 +86,7 @@ export const Route = createFileRoute("/api/blobs/$sha256" as any)({
         }
 
         return new Response(null, {
-          status: 200,
-          headers: {
-            ETag: sha256,
-            "Content-Length": String(object.size),
-          },
+          headers: blobResponseHeaders(sha256, object.size, accessResult.mediaType),
         });
       },
       GET: async ({ request, params }: { request: Request; params: { sha256: string } }) => {
@@ -97,11 +110,7 @@ export const Route = createFileRoute("/api/blobs/$sha256" as any)({
         });
 
         return new Response(object.body, {
-          headers: {
-            "Content-Type": accessResult.mediaType,
-            "Cache-Control": "private, max-age=31536000, immutable",
-            ETag: sha256,
-          },
+          headers: blobResponseHeaders(sha256, object.size, accessResult.mediaType),
         });
       },
     },

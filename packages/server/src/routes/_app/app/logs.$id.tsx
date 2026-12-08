@@ -73,6 +73,7 @@ import {
 
 import {
   extractImageReferences,
+  getBlobUrl,
   type ImageReference,
   replaceImageReferencesForDisplay,
 } from "../../../lib/message-utils";
@@ -933,15 +934,9 @@ function ImageGallery({ images }: { images: ImageReference[] }) {
   return (
     <div className="mt-3 flex flex-wrap gap-2">
       {images.map((img) => (
-        <a
-          key={img.sha256}
-          href={`/api/blobs/${img.sha256}`}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="block"
-        >
+        <a key={img.sha256} href={getBlobUrl(img.sha256)} target="_blank" rel="noopener noreferrer" className="block">
           <img
-            src={`/api/blobs/${img.sha256}`}
+            src={getBlobUrl(img.sha256)}
             alt={`Image ${img.sha256.slice(0, 8)}`}
             className="max-h-90 max-w-full rounded-lg border border-border object-contain hover:border-border/80"
             loading="lazy"
@@ -2145,9 +2140,9 @@ function ToolCallBlock({
           </CollapsibleContent>
         </Collapsible>
         {previewImage && (
-          <a href={`/api/blobs/${previewImage.sha256}`} target="_blank" rel="noopener noreferrer">
+          <a href={getBlobUrl(previewImage.sha256)} target="_blank" rel="noopener noreferrer">
             <img
-              src={`/api/blobs/${previewImage.sha256}`}
+              src={getBlobUrl(previewImage.sha256)}
               alt="Preview"
               className="max-h-96 rounded-lg border border-border"
             />

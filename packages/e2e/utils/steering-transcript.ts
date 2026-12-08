@@ -3,6 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { getTestDb } from "./db";
 import { createTranscript, testId } from "./factories";
+import { TEST_STORAGE_DIR } from "./storage";
 
 export async function seedSteeringTranscript(includeSteering = true) {
   const id = testId();
@@ -56,7 +57,7 @@ export async function seedSteeringTranscript(includeSteering = true) {
     messageCount: result.transcript.messageCount,
     repoId: null,
   });
-  const storageDirectory = path.resolve(import.meta.dirname!, "../../server/.data/storage/private/test-user-id");
+  const storageDirectory = path.join(TEST_STORAGE_DIR, "private/test-user-id");
   await mkdir(storageDirectory, { recursive: true });
   await writeFile(path.join(storageDirectory, `${result.transcript.id}.json`), JSON.stringify(result.transcript));
   const { db, sqlite, schema } = getTestDb();
