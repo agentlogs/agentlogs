@@ -12,6 +12,7 @@ import {
   type UnifiedTranscriptMessage,
 } from "./claudecode";
 import { parseGitRemoteUrl } from "./git";
+import { getRasterImageMediaType } from "./image-media-types";
 import { formatCwdWithTilde, normalizeRelativeCwd, relativizePaths } from "./paths";
 import type { LiteLLMModelPricing } from "./pricing";
 import {
@@ -91,7 +92,6 @@ const IGNORED_USER_PREFIXES = [
 
 const IMAGE_PLACEHOLDER_PATTERN = /^<image name=\[Image #\d+\]>$/i;
 const IMAGE_PLACEHOLDER_REGEXES = [/<image[^>]*>/gi, /<\/image>/gi, /\[\s*image\s*#?\d+\s*\]/gi];
-const ALLOWED_DATA_IMAGE_MEDIA_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"]);
 
 /**
  * Convert a Codex transcript from an in-memory event array.
@@ -653,8 +653,8 @@ function extractImageReference(
     return null;
   }
 
-  const mediaType = (match[1] || "").trim().toLowerCase();
-  if (!ALLOWED_DATA_IMAGE_MEDIA_TYPES.has(mediaType)) {
+  const mediaType = getRasterImageMediaType(match[1]);
+  if (!mediaType) {
     return null;
   }
   const base64Data = match[2];

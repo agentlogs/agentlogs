@@ -17,6 +17,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getHomePageData, getTranscriptsPaginated } from "../../../lib/server-functions";
 import { useInfiniteScroll } from "../../../hooks/use-infinite-scroll";
 import { ClientOnly } from "../../../components/client-only";
+import { getBlobUrl } from "../../../lib/message-utils";
 
 const endOfListQuotes = [
   { text: "That's all, folks!", author: "Porky Pig" },
@@ -400,7 +401,7 @@ function TranscriptItem({ transcript }: { transcript: TranscriptData }) {
         {/* Preview image thumbnail - hidden on smaller screens */}
         {transcript.previewBlobSha256 && (
           <img
-            src={`/api/blobs/${transcript.previewBlobSha256}`}
+            src={getBlobUrl(transcript.previewBlobSha256)}
             alt=""
             className="hidden max-h-22 w-auto max-w-40 shrink-0 rounded-md border border-border object-contain md:block"
             loading="lazy"

@@ -72,6 +72,22 @@ test.describe("AuthZ enforcement", () => {
     expect(response.status()).toBe(403);
   });
 
+  test("profile images are managed by the sign-in provider", async ({ request }) => {
+    const headers = { Authorization: `Bearer ${OTHER_USER_TOKEN}` };
+    const imageUpdate = await request.post("/api/auth/update-user", {
+      headers,
+      data: { image: "https://example.com/avatar.png" },
+    });
+    expect(imageUpdate.status()).toBe(400);
+    expect(await imageUpdate.json()).toMatchObject({ message: "Profile images are managed by the sign-in provider" });
+
+    const nameUpdate = await request.post("/api/auth/update-user", {
+      headers,
+      data: { name: "Other User" },
+    });
+    expect(nameUpdate.status()).toBe(200);
+  });
+
   test("non-owner cannot track commits for another user's transcript", async ({ request }) => {
     const response = await request.post("/api/commit-track", {
       headers: {

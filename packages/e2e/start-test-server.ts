@@ -17,6 +17,7 @@ import * as schema from "../server/src/db/schema";
 import path from "path";
 import fs from "fs";
 import { TEST_AUTH_SECRET } from "./utils/sign-cookie";
+import { TEST_STORAGE_DIR } from "./utils/storage";
 
 // Log file for server output - read by globalTeardown on failure
 export const SERVER_LOG_FILE = path.join(import.meta.dirname!, ".server-output.log");
@@ -168,6 +169,7 @@ function startViteServer() {
       ...process.env,
       VITE_USE_TEST_DB: "true",
       DB_LOCAL_PATH: TEST_DB_LOCAL_PATH,
+      STORAGE_DIR: TEST_STORAGE_DIR,
       BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
       GITHUB_CLIENT_ID: TEST_GITHUB_CLIENT_ID,
       GITHUB_CLIENT_SECRET: TEST_GITHUB_CLIENT_SECRET,
@@ -187,6 +189,7 @@ function startViteServer() {
 
 async function main() {
   deleteExistingDatabase();
+  fs.rmSync(TEST_STORAGE_DIR, { recursive: true, force: true });
   await applyMigrations();
   seedDatabase();
   startViteServer();

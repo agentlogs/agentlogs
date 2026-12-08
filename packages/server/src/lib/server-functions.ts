@@ -7,6 +7,7 @@ import { createDrizzle } from "../db";
 import * as queries from "../db/queries";
 import {
   commitTracking,
+  repos,
   teamInvites,
   teamMembers,
   teams,
@@ -20,6 +21,8 @@ import {
 import { createAuth } from "./auth";
 import { requireActiveUser, tryGetActiveUserId } from "./access-control";
 import { logger } from "./logger";
+import { getLegacyTranscriptStorageKey } from "./storage-key";
+import { readTranscriptStorage } from "./transcript-storage";
 
 let cuidGenerator: (() => string) | undefined;
 const getCuidGenerator = () => {
@@ -179,33 +182,18 @@ export const getTranscript = createServerFn({ method: "GET" })
   .handler(async ({ data: id }) => {
     const db = createDrizzle(env.DB);
     const viewerId = await tryGetUserId();
+    const isAdmin = viewerId ? (await queries.getUserRole(db, viewerId)) === "admin" : false;
 
-    let transcript;
-    let isAdmin = false;
-
-    if (viewerId) {
-      // Authenticated user - use full access control
-      const viewerRole = await queries.getUserRole(db, viewerId);
-      isAdmin = viewerRole === "admin";
-      transcript = await queries.getTranscriptWithAccess(db, viewerId, id);
-    } else {
-      // Unauthenticated user - only allow public transcripts
-      transcript = await queries.getPublicTranscript(db, id);
-    }
-
-    if (!transcript) {
+    const loadTranscript = () =>
+      viewerId ? queries.getTranscriptWithAccess(db, viewerId, id) : queries.getPublicTranscript(db, id);
+    const initialTranscript = await loadTranscript();
+    if (!initialTranscript) {
       throw new Error("Transcript not found");
     }
 
-    // Determine R2 key based on whether this is a repo or private transcript
-    // Note: Use transcript owner's userId for R2 path, not viewer's
-    const r2Key = transcript.repoName
-      ? `${transcript.repoName}/${transcript.transcriptId}.json`
-      : `private/${transcript.userId}/${transcript.transcriptId}.json`;
-
     // Fetch R2 content AND commits in parallel for better performance
-    const [r2Object, commits] = await Promise.all([
-      env.BUCKET.get(r2Key),
+    const [{ object: r2Object, storageKey: r2Key, transcript }, commits] = await Promise.all([
+      readTranscriptStorage(initialTranscript, loadTranscript),
       db
         .select({
           commitSha: commitTracking.commitSha,
@@ -214,7 +202,7 @@ export const getTranscript = createServerFn({ method: "GET" })
           timestamp: commitTracking.timestamp,
         })
         .from(commitTracking)
-        .where(eq(commitTracking.transcriptId, transcript.id))
+        .where(eq(commitTracking.transcriptId, initialTranscript.id))
         .orderBy(commitTracking.timestamp),
     ]);
 
@@ -939,39 +927,46 @@ export const deleteTranscript = createServerFn({ method: "POST" })
     const userRole = await queries.getUserRole(db, userId);
     const isAdmin = userRole === "admin";
 
-    // Get transcript with repo info for R2 key construction
-    const transcript = await db.query.transcripts.findFirst({
-      where: eq(transcripts.id, transcriptId),
-      with: {
-        repo: {
-          columns: { repo: true },
-        },
-      },
-    });
+    // Capture the deleted row's current object key in the same statement that removes it.
+    const transcript = db
+      .delete(transcripts)
+      .where(and(eq(transcripts.id, transcriptId), isAdmin ? undefined : eq(transcripts.userId, userId)))
+      .returning({
+        repoId: transcripts.repoId,
+        storageKey: transcripts.storageKey,
+        transcriptId: transcripts.transcriptId,
+        userId: transcripts.userId,
+      })
+      .get();
 
     if (!transcript) {
-      throw new Error("Transcript not found");
+      const existing = db
+        .select({ id: transcripts.id })
+        .from(transcripts)
+        .where(eq(transcripts.id, transcriptId))
+        .get();
+      throw new Error(existing ? "You can only delete your own transcripts" : "Transcript not found");
     }
 
-    // Check if user is owner or admin
-    if (transcript.userId !== userId && !isAdmin) {
-      throw new Error("You can only delete your own transcripts");
+    try {
+      let r2Key = transcript.storageKey;
+      if (r2Key === null) {
+        const repo = transcript.repoId
+          ? db.select({ repo: repos.repo }).from(repos).where(eq(repos.id, transcript.repoId)).get()
+          : null;
+        if (repo || !transcript.repoId) {
+          r2Key = getLegacyTranscriptStorageKey(repo?.repo, transcript.userId, transcript.transcriptId);
+        }
+      }
+      if (r2Key) {
+        await env.BUCKET.delete(r2Key);
+      }
+    } catch (error) {
+      logger.error("Failed to remove deleted transcript content from R2", {
+        transcriptId,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
-
-    // Construct R2 key based on whether it's a repo or private transcript
-    const repoName = transcript.repo?.repo;
-    const r2Key = repoName
-      ? `${repoName}/${transcript.transcriptId}.json`
-      : `private/${transcript.userId}/${transcript.transcriptId}.json`;
-
-    // Delete from R2 first
-    await env.BUCKET.delete(r2Key);
-    logger.info("Deleted unified transcript from R2", { r2Key });
-
-    // Delete transcript record from database
-    // Note: Associated transcript_blobs will be cascade deleted
-    // but we do NOT delete the blobs themselves (they may be shared)
-    await db.delete(transcripts).where(eq(transcripts.id, transcriptId));
 
     logger.info("Transcript deleted successfully", {
       transcriptId,

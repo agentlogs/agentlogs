@@ -22,7 +22,8 @@
     "./redact": "./src/redact.ts",
     "./redact-sensitive-files": "./src/redact-sensitive-files.ts",
     "./models": "./src/models.ts",
-    "./file-links": "./src/file-links.ts"
+    "./file-links": "./src/file-links.ts",
+    "./image-media-types": "./src/image-media-types.ts"
   },
   "scripts": {
     "check": "tsgo --project tsconfig.json"

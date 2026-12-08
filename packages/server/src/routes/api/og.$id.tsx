@@ -13,7 +13,6 @@ interface TranscriptData {
   preview: string;
   userName: string | null;
   userUsername: string | null;
-  userImage: string | null;
   source: string;
   linesAdded: number;
   linesRemoved: number;
@@ -104,7 +103,7 @@ function SourceIcon({ source }: { source: string }) {
   }
 }
 
-// User icon (fallback when no avatar)
+// Render a local icon so link previews never fetch profile images.
 function UserIcon() {
   return (
     <svg width="20" height="20" viewBox="0 0 24 24" fill="#a1a1aa">
@@ -202,18 +201,7 @@ function OgImage({ data }: { data: TranscriptData }) {
             gap: "10px",
           }}
         >
-          {data.userImage ? (
-            <img
-              src={data.userImage}
-              width={24}
-              height={24}
-              style={{
-                borderRadius: "9999px",
-              }}
-            />
-          ) : (
-            <UserIcon />
-          )}
+          <UserIcon />
           {data.userUsername && (
             <span
               style={{
@@ -379,7 +367,6 @@ export const Route = createFileRoute("/api/og/$id" as any)({
             preview: transcript.preview ?? "",
             userName: transcript.userName,
             userUsername: transcript.userUsername,
-            userImage: transcript.userImage,
             source: transcript.source,
             linesAdded: transcript.linesAdded ?? 0,
             linesRemoved: transcript.linesRemoved ?? 0,

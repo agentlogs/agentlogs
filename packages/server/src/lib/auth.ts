@@ -1,5 +1,6 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { bearer, deviceAuthorization, genericOAuth } from "better-auth/plugins";
 import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { eq } from "drizzle-orm";
@@ -86,6 +87,13 @@ function buildAuth() {
     baseURL: env.WEB_URL,
     trustedOrigins: [env.WEB_URL],
     plugins,
+    hooks: {
+      before: createAuthMiddleware(async (ctx) => {
+        if (ctx.path === "/update-user" && ctx.body && Object.hasOwn(ctx.body, "image")) {
+          throw new APIError("BAD_REQUEST", { message: "Profile images are managed by the sign-in provider" });
+        }
+      }),
+    },
     databaseHooks: {
       user: {
         create: {
